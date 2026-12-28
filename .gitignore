@@ -1,0 +1,17 @@
+# Build output
+/target/
+**/target/
+
+# Rust backup and temp files
+**/*.rs.bk
+*.pdb
+
+# Local environment and logs
+.env
+.env.local
+*.log
+
+# Editor and OS files
+.DS_Store
+.idea/
+.vscode/
