@@ -1,0 +1,10 @@
+[package]
+name = "aegis-postgres"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Postgres store for aegis-orchestrator durable runs."
+
+[dependencies]
+aegis-core = { path = "../aegis-core" }
+postgres = "0.19"

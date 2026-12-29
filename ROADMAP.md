@@ -13,9 +13,13 @@ Six milestones, M0 to M5. Each milestone is testable on its own. Numbers in the 
 
 ## M1: durable runs
 
-- [ ] Run state machine: one run is a sequence of steps
-- [ ] Postgres checkpoints for each finished step
-- [ ] Crash-resume test: kill the process mid-run, resume, count repeated side effects (goal: 0)
+- [x] Run state machine: one run is a sequence of steps
+- [x] Store trait in `aegis-core` and Postgres store in `aegis-postgres`
+- [x] Postgres checkpoints for each finished step, with plain SQL migrations
+- [x] Atomic step commit: step status, checkpoint and side effect in one transaction
+- [x] Crash-resume test: kill the worker connection mid-run, resume, count repeated side effects (measured: 0)
+- [x] Unit tests for the state machine run without Postgres; Postgres tests skip clearly without a database URL
+- [x] CI runs the Postgres tests against a Postgres service container
 
 ## M2: tool sandbox
 

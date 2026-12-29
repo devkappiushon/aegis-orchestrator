@@ -8,7 +8,7 @@ Aegis keeps run state in Postgres, checks a policy before each tool call, runs e
 
 ## Status
 
-Milestone M0: repository groundwork. The workspace has one crate, `aegis-core`, with the `Decision` type for policy verdicts. There is no runtime code yet.
+Milestone M1: durable run state machine and Postgres store. `aegis-core` holds the `Decision` type, the run state machine, the store trait and the run executor. `aegis-postgres` implements the store on Postgres with SQL migrations in `migrations/`. A crash-resume test kills a worker connection mid run, resumes the run and checks that the side effect happens once. The other v0.1 parts are not built yet.
 
 ## Scope of v0.1
 
@@ -66,14 +66,15 @@ See `docs/architecture.md` for each component.
 
 ## Numbers
 
-Every value here is a placeholder. Each number is measured in a later milestone and then filled in.
+Every value here is a placeholder until it is measured. M1 filled in the crash resume rows. The rest are still placeholders.
 
 | Metric | Value |
 | --- | --- |
 | Policy check overhead per tool call, ms | TBD, measured later |
 | Sandbox start time, ms | TBD, measured later |
 | Fuel-limited tool call time, ms | TBD, measured later |
-| Crash resume: repeated side effects after kill and resume | TBD, measured later |
+| Crash resume: repeated side effects after kill and resume | 0 |
+| Checkpoints per finished step | 1 (3 checkpoints for a 3-step run) |
 | Deterministic replay: same tool decisions from the same checkpoints | TBD, measured later |
 | Guardrail latency per check, ms | TBD, measured later |
 | End-to-end demo task with 3 tools, with velox in the loop | TBD, measured later |
@@ -88,6 +89,19 @@ cargo build
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
+```
+
+The state machine unit tests run without a database.
+
+The Postgres tests in `crates/aegis-postgres/tests` run when `AEGIS_TEST_DATABASE_URL` is set and print a SKIPPED line when it is not. To run them against a local Postgres:
+
+```
+docker run --rm -d --name aegis-test-postgres \
+  -e POSTGRES_USER=postgres -e POSTGRES_PASSWORD=postgres \
+  -e POSTGRES_DB=aegis_test -p 127.0.0.1:55432:5432 postgres:16
+
+AEGIS_TEST_DATABASE_URL=postgres://postgres:postgres@127.0.0.1:55432/aegis_test \
+  cargo test --workspace
 ```
 
 ## License

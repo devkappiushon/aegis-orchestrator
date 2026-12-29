@@ -1,7 +1,15 @@
 //! Core types for aegis-orchestrator.
 //!
-//! This crate starts with the policy verdict type. Later milestones add the
-//! run state machine, the policy rules and the audit record types.
+//! The crate holds the policy verdict type, the durable run state machine and
+//! the store trait. Storage backends live in separate crates.
+
+mod run;
+mod store;
+
+pub use run::{Run, RunId, RunStatus, StateError, Step, StepStatus};
+pub use store::{
+    execute_run, has_unfinished_steps, Checkpoint, RunStore, StepExecutor, StepOutput, StoreError,
+};
 
 /// Verdict for one tool call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
