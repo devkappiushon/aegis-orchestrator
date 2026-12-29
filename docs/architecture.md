@@ -2,7 +2,7 @@
 
 Aegis is the control plane for runs of an AI agent that calls tools. It records what the run did, why each tool call was allowed, and how to stop or undo it.
 
-v0.1 has these parts: a durable run state machine, Postgres checkpoints, a policy gate, a wasmtime tool sandbox, guardrails, an append-only audit log, a model backend and a console. This file describes the design. In code today: the `Decision` type, the M1 run state machine, the run executor, the Postgres store and the M2 wasmtime sandbox.
+v0.1 has these parts: a durable run state machine, Postgres checkpoints, a policy gate, a wasmtime tool sandbox, guardrails, an append-only audit log, a model backend and a console. This file describes the design. In code today: the `Decision` type, the M1 run state machine, the run executor, the Postgres store, the M2 wasmtime sandbox and the M3 policy gate, guardrails and append-only audit log.
 
 ```
 console (Next.js)
@@ -77,13 +77,22 @@ A step with a checkpoint is never executed again, so a side effect applied with 
 
 ## Policy gate
 
-The policy gate runs before every tool call. It reads a small config file with an allow-list and a deny-list and returns one of three verdicts:
+The policy gate runs before every tool call in `SandboxStepExecutor`. The rule set comes from a small line based config file, `config/policy.conf`. The parser is in `crates/aegis-core/src/policy.rs`.
+
+- Blank lines and lines that start with `#` are ignored.
+- `default allow`, `default deny` or `default ask` sets the verdict for calls that match no rule. The default verdict is `allow`, so the shipped config is permissive and allows every tool call.
+- `allow <tool>`, `deny <tool>` or `ask <tool>` is a rule for one tool name. The tool name `*` matches every tool.
+- `deny <tool> when input contains <text>` adds an input condition. The condition checks the text form of the tool input, which is the tool arguments joined by spaces.
+
+A rule set can hold any mix of allow, deny and ask rules. When several rules match, `Deny` wins over `Ask`, and `Ask` wins over `Allow`. The verdict and the matched rule or default are returned together.
+
+The gate returns one of three verdicts:
 
 - `Allow`: the tool call goes to the sandbox.
-- `Deny`: the tool call stops here and never reaches the sandbox.
-- `Ask`: the run pauses and waits for the operator.
+- `Deny`: the step fails with a reason that starts with `denied by policy` and the call never reaches the sandbox.
+- `Ask`: the step finishes with a state that starts with `needs operator approval` and the tool does not run.
 
-The deny-list wins over the allow-list. A tool that is in neither list gets `Ask`. The verdict and its reason are written to the audit log.
+The executor counts sandbox calls, so tests can check that a denied or ask call does not reach the sandbox. The verdict and its reason are written to the audit log before the verdict is applied.
 
 ## Sandbox
 
@@ -103,16 +112,42 @@ Measured on DEADSKY in WSL with a release build: sandbox start (engine plus comp
 
 ## Guardrails
 
-Two checks guard the text:
+Two checks guard the text. Both are plain string scans in `crates/aegis-core/src/guardrails.rs`, so they add no dependency. Both run in the orchestrator, not in the sandbox.
 
-- A prompt injection pattern check on tool output before the text goes back to the model.
-- A PII scrub on text before it is written to the log.
+The prompt injection check runs on tool output text before it can go back to the model. It compares the lowercase text against these named patterns:
 
-Both checks run in the orchestrator, not in the sandbox.
+- `ignore_previous_instructions`: `ignore previous instructions` or `ignore all previous instructions`.
+- `system_prompt`: `system prompt`.
+- `role_override`: `you are now`.
+- `shell_exfil`: `curl `, `wget ` or `nc -e`.
+- `file_exfil`: `/etc/passwd`, `id_rsa` or `.ssh/`.
+
+The check returns a flagged result with the name of the first matched pattern. Clean text returns a result with `flagged` false and no pattern. The step executor runs this check on tool output and adds the pattern name to the checkpoint state when a pattern matches.
+
+The PII scrub runs before text is written to the audit log. `AuditEvent::new` scrubs the payload, so every event type uses the same path. It replaces each match with a stable marker:
+
+- Email addresses become `[EMAIL]`.
+- Phone numbers with 10 or 11 digits become `[PHONE]`.
+- Card numbers and other digit runs with 13 or more digits become `[CARD]`.
+
+Groups may contain spaces, dots, parentheses or hyphens as separators.
 
 ## Audit log
 
-The audit log is append-only. Each record covers a model call, a policy verdict or a tool call. A record holds the run and step id, the event type, inputs, an output hash, fuel used and duration. Text fields are scrubbed before write. The console and the tests read only this log and the checkpoints.
+The audit log is append-only. The schema is in `migrations/0002_audit.sql` and the table is `audit_events` with these columns:
+
+- `id`: row id from a sequence.
+- `run_id`: run that owns the event.
+- `step_index`: step that produced the event.
+- `kind`: `policy_verdict` or `tool_call`.
+- `payload`: JSONB payload.
+- `created_at`: created time.
+
+A policy verdict event holds the tool name, input, verdict and reason. A tool call event holds the tool name, input, output text, SHA-256 output hash in hex, fuel used and duration in ms. Fuel used is the call limit minus the fuel that remains in the wasm store. A failed tool call records the error text and a null output hash. Model call events are not built yet because there is no model backend in M3.
+
+The Postgres store has three audit methods: `append_audit_event` inserts one row, `audit_events` lists the events of a run in id order, and the `AuditSink` trait method `append` wraps the insert for the executor. There is no update or delete method in the API. A trigger on `audit_events` also rejects `UPDATE` and `DELETE`, so the table is append-only at the database level. Text in the payload is scrubbed for PII by `AuditEvent::new` before the insert.
+
+Each audit row is its own insert with the run id and step index, not part of the step transaction. This keeps a policy verdict for a denied or ask call even when the step never commits a checkpoint. It also keeps the verdict durable before the tool runs. The console and the tests read only this log and the checkpoints.
 
 ## Model backend
 
@@ -122,9 +157,10 @@ The model backend is any OpenAI-compatible HTTP endpoint. The orchestrator sends
 
 Each metric in the README table maps to one place:
 
-- Policy check overhead: time around the policy gate call.
+- Policy check overhead: time around the policy gate call. Measured in M3: 0.000066 ms per call, release build in WSL on DEADSKY, mean of 10,000 calls on a 4-rule config.
 - Sandbox start and fuel-limited call time: time around sandbox start and the tool call. Measured in M2: 0.69 ms to start (engine plus small WAT compile) and 0.50 ms for a call that hits the default fuel limit, release build in WSL on DEADSKY.
 - Crash resume: kill the process mid-run, resume, count repeated side effects. Measured in M1: 0 repeated side effects, 3 checkpoints for a 3-step run (1 per finished step).
 - Deterministic replay: run the same checkpoints twice, compare tool decisions.
-- Guardrail latency: time around each guardrail check.
+- Guardrail latency: time around each guardrail check. Measured in M3: 0.000296 ms per check for the injection check plus the PII scrub on one short text, release build in WSL on DEADSKY, mean of 10,000 checks.
+- Audit events per run: 2 per tool call, one policy verdict and one tool call. A run with 2 tool calls writes 4 events.
 - End-to-end: one demo task with 3 tools, with and without velox-serve in the loop.

@@ -8,3 +8,6 @@ description = "Postgres store for aegis-orchestrator durable runs."
 [dependencies]
 aegis-core = { path = "../aegis-core" }
 postgres = "0.19"
+
+[dev-dependencies]
+aegis-sandbox = { path = "../aegis-sandbox" }

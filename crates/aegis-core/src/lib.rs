@@ -1,11 +1,20 @@
 //! Core types for aegis-orchestrator.
 //!
-//! The crate holds the policy verdict type, the durable run state machine and
-//! the store trait. Storage backends live in separate crates.
+//! The crate holds the durable run state machine, the policy gate, the
+//! guardrails, the audit event types and the store trait. Storage backends
+//! live in separate crates.
 
+mod audit;
+mod guardrails;
+mod policy;
 mod run;
 mod store;
 
+pub use audit::{sha256_hex, AuditEvent, AuditSink, KIND_POLICY_VERDICT, KIND_TOOL_CALL};
+pub use guardrails::{
+    check_injection, scrub_pii, InjectionCheck, CARD_MARKER, EMAIL_MARKER, PHONE_MARKER,
+};
+pub use policy::{Policy, PolicyDecision, PolicyError, Rule};
 pub use run::{Run, RunId, RunStatus, StateError, Step, StepStatus};
 pub use store::{
     execute_run, has_unfinished_steps, Checkpoint, RunStore, StepExecutor, StepOutput, StoreError,

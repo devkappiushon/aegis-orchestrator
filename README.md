@@ -8,7 +8,7 @@ Aegis keeps run state in Postgres, checks a policy before each tool call, runs e
 
 ## Status
 
-Milestone M2: wasmtime tool sandbox and durable runs. `aegis-core` holds the `Decision` type, the run state machine, the store trait and the run executor. `aegis-postgres` implements the store on Postgres with SQL migrations in `migrations/`. A crash-resume test kills a worker connection mid run, resumes the run and checks that the side effect happens once. `aegis-sandbox` runs a wasm tool in a fresh store with a fuel limit and a memory cap per call, and plugs into the run executor as a `StepExecutor`. The other v0.1 parts are not built yet.
+Milestone M3: policy gate, guardrails and append-only audit log. `aegis-core` holds the `Decision` type, the run state machine, the store trait, the run executor, the policy gate, the guardrails and the audit event types. `aegis-postgres` implements the store and the append-only `audit_events` table on Postgres with SQL migrations in `migrations/`. A crash-resume test kills a worker connection mid run, resumes the run and checks that the side effect happens once. `aegis-sandbox` runs a wasm tool in a fresh store with a fuel limit and a memory cap per call, and plugs into the run executor as a `StepExecutor`. The step executor runs the policy gate before every tool call and writes audit events for each verdict and tool call. The default policy config in `config/policy.conf` is permissive. The other v0.1 parts are not built yet.
 
 ## Scope of v0.1
 
@@ -66,11 +66,11 @@ See `docs/architecture.md` for each component.
 
 ## Numbers
 
-Every value here is a placeholder until it is measured. M1 filled in the crash resume rows. M2 filled in the sandbox rows and the sandbox limit rows. The rest are still placeholders.
+Every value here is a placeholder until it is measured. M1 filled in the crash resume rows. M2 filled in the sandbox rows and the sandbox limit rows. M3 filled in the policy check, guardrail and audit event rows. The rest are still placeholders.
 
 | Metric | Value |
 | --- | --- |
-| Policy check overhead per tool call, ms | TBD, measured later |
+| Policy check overhead per tool call, ms | 0.000066 (release build, WSL on DEADSKY, rule set with 4 rules, mean of 10,000) |
 | Sandbox start time, ms | 0.69 (release build, WSL on DEADSKY, engine plus small WAT compile, mean of 20) |
 | Fuel-limited tool call time, ms | 0.50 (release build, WSL on DEADSKY, default fuel limit, mean of 20) |
 | Sandbox fuel limit per call | 1,000,000 units (default, override per call) |
@@ -78,7 +78,8 @@ Every value here is a placeholder until it is measured. M1 filled in the crash r
 | Crash resume: repeated side effects after kill and resume | 0 |
 | Checkpoints per finished step | 1 (3 checkpoints for a 3-step run) |
 | Deterministic replay: same tool decisions from the same checkpoints | TBD, measured later |
-| Guardrail latency per check, ms | TBD, measured later |
+| Guardrail latency per check, ms | 0.000296 (release build, WSL on DEADSKY, injection check plus PII scrub on one short text, mean of 10,000) |
+| Audit events per run | 2 per tool call (one policy verdict and one tool call), 4 for a run with 2 tool calls |
 | End-to-end demo task with 3 tools, with velox in the loop | TBD, measured later |
 | End-to-end demo task with 3 tools, without velox in the loop | TBD, measured later |
 
@@ -93,9 +94,9 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-The state machine and sandbox unit tests run without a database or network. The sandbox tests use small WAT modules built in the test files.
+The core and sandbox tests run without a database or network. The sandbox tests use small WAT modules built in the test files. The default policy config file is `config/policy.conf`.
 
-The Postgres tests in `crates/aegis-postgres/tests` run when `AEGIS_TEST_DATABASE_URL` is set and print a SKIPPED line when it is not. To run them against a local Postgres:
+The Postgres tests in `crates/aegis-postgres/tests` (crash resume and audit log) run when `AEGIS_TEST_DATABASE_URL` is set and print a SKIPPED line when it is not. To run them against a local Postgres:
 
 ```
 docker run --rm -d --name aegis-test-postgres \

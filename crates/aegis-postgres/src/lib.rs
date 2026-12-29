@@ -6,12 +6,16 @@
 use std::time::SystemTime;
 
 use aegis_core::{
-    Checkpoint, Run, RunId, RunStatus, RunStore, StateError, Step, StepStatus, StoreError,
+    AuditEvent, AuditSink, Checkpoint, Run, RunId, RunStatus, RunStore, StateError, Step,
+    StepStatus, StoreError,
 };
 use postgres::GenericClient;
 
 /// SQL migration for the M1 tables.
 pub const MIGRATION_0001: &str = include_str!("../../../migrations/0001_init.sql");
+
+/// SQL migration for the M3 append-only audit log.
+pub const MIGRATION_0002: &str = include_str!("../../../migrations/0002_audit.sql");
 
 /// Store backed by one Postgres connection.
 pub struct PostgresStore {
@@ -25,9 +29,10 @@ impl PostgresStore {
         Ok(Self { client })
     }
 
-    /// Apply the M1 schema. Safe to run more than once.
+    /// Apply the M1 and M3 schema. Safe to run more than once.
     pub fn migrate(&mut self) -> Result<(), StoreError> {
-        self.client.batch_execute(MIGRATION_0001).map_err(backend)
+        self.client.batch_execute(MIGRATION_0001).map_err(backend)?;
+        self.client.batch_execute(MIGRATION_0002).map_err(backend)
     }
 
     /// Backend process id of this connection, for crash tests.
@@ -58,6 +63,61 @@ impl PostgresStore {
             )
             .map_err(backend)?;
         Ok(row.get(0))
+    }
+
+    /// Append one audit event and return its row id.
+    ///
+    /// The audit log is insert-only. There is no update or delete method.
+    pub fn append_audit_event(&mut self, event: &AuditEvent) -> Result<i64, StoreError> {
+        let row = self
+            .client
+            .query_one(
+                "INSERT INTO audit_events (run_id, step_index, kind, payload, created_at) \
+                 VALUES ($1, $2, $3, $4::text::jsonb, $5) RETURNING id",
+                &[
+                    &event.run_id.as_str(),
+                    &(event.step_index as i32),
+                    &event.kind,
+                    &event.payload,
+                    &event.created_at,
+                ],
+            )
+            .map_err(backend)?;
+        Ok(row.get("id"))
+    }
+
+    /// List the audit events of a run in append order.
+    pub fn audit_events(&mut self, run_id: &RunId) -> Result<Vec<AuditEvent>, StoreError> {
+        let rows = self
+            .client
+            .query(
+                "SELECT id, step_index, kind, payload::text AS payload, created_at \
+                 FROM audit_events WHERE run_id = $1 ORDER BY id",
+                &[&run_id.as_str()],
+            )
+            .map_err(backend)?;
+        let mut events = Vec::with_capacity(rows.len());
+        for row in rows {
+            let index: i32 = row.get("step_index");
+            events.push(AuditEvent {
+                id: Some(row.get("id")),
+                run_id: run_id.clone(),
+                step_index: u32::try_from(index)
+                    .map_err(|_| StoreError::Backend(format!("bad step index: {index}")))?,
+                kind: row.get("kind"),
+                payload: row.get("payload"),
+                created_at: row.get("created_at"),
+            });
+        }
+        Ok(events)
+    }
+}
+
+impl AuditSink for PostgresStore {
+    fn append(&mut self, event: &AuditEvent) -> Result<(), String> {
+        self.append_audit_event(event)
+            .map(|_| ())
+            .map_err(|err| err.to_string())
     }
 }
 

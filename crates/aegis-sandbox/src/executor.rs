@@ -1,8 +1,17 @@
 //! Run step executor that calls wasm tools through the sandbox.
+//!
+//! The policy gate runs before every tool call. A denied call fails the step
+//! and never reaches the sandbox. An ask verdict finishes the step with a
+//! "needs operator approval" state and does not run the tool. Each verdict
+//! and each tool call is written to the optional audit sink.
 
 use std::collections::HashMap;
+use std::time::Instant;
 
-use aegis_core::{Run, Step, StepExecutor, StepOutput};
+use aegis_core::{
+    check_injection, sha256_hex, AuditEvent, AuditSink, Decision, Policy, Run, Step, StepExecutor,
+    StepOutput,
+};
 
 use crate::{SandboxLimits, WasmTool};
 
@@ -24,17 +33,25 @@ pub struct ToolStep {
 /// A step with no registered call finishes with a plain checkpoint. A failed
 /// tool call returns the sandbox error text. The run executor marks the step
 /// and the run failed and keeps the error text in the returned error.
+///
+/// The executor starts with the permissive policy and no audit sink.
 pub struct SandboxStepExecutor {
     tools: HashMap<String, WasmTool>,
     steps: HashMap<String, ToolStep>,
+    policy: Policy,
+    audit: Option<Box<dyn AuditSink>>,
+    tool_calls: usize,
 }
 
 impl SandboxStepExecutor {
-    /// Create an empty executor.
+    /// Create an empty executor with the permissive policy.
     pub fn new() -> Self {
         Self {
             tools: HashMap::new(),
             steps: HashMap::new(),
+            policy: Policy::permissive(),
+            audit: None,
+            tool_calls: 0,
         }
     }
 
@@ -47,6 +64,35 @@ impl SandboxStepExecutor {
     pub fn register_step(&mut self, step_name: impl Into<String>, call: ToolStep) {
         self.steps.insert(step_name.into(), call);
     }
+
+    /// Set the policy gate rule set.
+    pub fn set_policy(&mut self, policy: Policy) {
+        self.policy = policy;
+    }
+
+    /// Set the policy gate rule set and return the executor.
+    pub fn with_policy(mut self, policy: Policy) -> Self {
+        self.policy = policy;
+        self
+    }
+
+    /// Set the insert-only audit sink.
+    pub fn set_audit_sink(&mut self, sink: Box<dyn AuditSink>) {
+        self.audit = Some(sink);
+    }
+
+    /// Number of tool calls that reached the sandbox.
+    pub fn tool_call_count(&self) -> usize {
+        self.tool_calls
+    }
+
+    fn record(&mut self, event: AuditEvent) -> Result<(), String> {
+        if let Some(sink) = self.audit.as_mut() {
+            sink.append(&event)
+                .map_err(|err| format!("audit log error: {err}"))?;
+        }
+        Ok(())
+    }
 }
 
 impl Default for SandboxStepExecutor {
@@ -56,26 +102,104 @@ impl Default for SandboxStepExecutor {
 }
 
 impl StepExecutor for SandboxStepExecutor {
-    fn execute(&mut self, _run: &Run, step: &Step) -> Result<StepOutput, String> {
-        let Some(call) = self.steps.get(&step.name) else {
+    fn execute(&mut self, run: &Run, step: &Step) -> Result<StepOutput, String> {
+        let Some(call) = self.steps.get(&step.name).cloned() else {
             return Ok(StepOutput {
                 state: format!("step {} finished", step.name),
                 side_effect: None,
             });
         };
+        let input_text = call
+            .args
+            .iter()
+            .map(|arg| arg.to_string())
+            .collect::<Vec<_>>()
+            .join(" ");
+
+        let verdict = self.policy.evaluate(&call.tool, &input_text);
+        self.record(AuditEvent::policy_verdict(
+            run.id.clone(),
+            step.index,
+            &call.tool,
+            &input_text,
+            verdict.decision,
+            &verdict.reason,
+        ))?;
+        match verdict.decision {
+            Decision::Allow => {}
+            Decision::Deny => {
+                return Err(format!("denied by policy: {}", verdict.reason));
+            }
+            Decision::Ask => {
+                return Ok(StepOutput {
+                    state: format!("needs operator approval: {}", verdict.reason),
+                    side_effect: None,
+                });
+            }
+        }
+
         let tool = self
             .tools
             .get(&call.tool)
+            .cloned()
             .ok_or_else(|| format!("unknown tool `{}`", call.tool))?;
-        let result = match call.limits {
-            Some(limits) => tool.call_i32_with_limits(&call.export, &call.args, limits),
-            None => tool.call_i32(&call.export, &call.args),
+        let limits = call.limits.unwrap_or_else(|| tool.default_limits());
+        self.tool_calls += 1;
+        let started = Instant::now();
+        let report = tool.call_i32_with_limits_report(&call.export, &call.args, limits);
+        let duration_ms = started.elapsed().as_secs_f64() * 1000.0;
+
+        match report.value {
+            Ok(result) => {
+                let output_text = result.to_string();
+                let output_hash = sha256_hex(output_text.as_bytes());
+                let check = check_injection(&output_text);
+                let state = if check.flagged {
+                    format!(
+                        "tool={} export={} result={} injection={}",
+                        call.tool,
+                        call.export,
+                        result,
+                        check.pattern.unwrap_or("flagged")
+                    )
+                } else {
+                    format!(
+                        "tool={} export={} result={}",
+                        call.tool, call.export, result
+                    )
+                };
+                self.record(AuditEvent::tool_call(
+                    run.id.clone(),
+                    step.index,
+                    &call.tool,
+                    &input_text,
+                    Some(&output_text),
+                    Some(&output_hash),
+                    report.fuel_used,
+                    duration_ms,
+                    None,
+                ))?;
+                Ok(StepOutput {
+                    state,
+                    side_effect: None,
+                })
+            }
+            Err(err) => {
+                let message = format!("sandbox error: {err}");
+                self.record(AuditEvent::tool_call(
+                    run.id.clone(),
+                    step.index,
+                    &call.tool,
+                    &input_text,
+                    None,
+                    None,
+                    report.fuel_used,
+                    duration_ms,
+                    Some(&message),
+                ))?;
+                Err(message)
+            }
         }
-        .map_err(|err| format!("sandbox error: {err}"))?;
-        Ok(StepOutput {
-            state: format!("tool={} export={} result={result}", call.tool, call.export),
-            side_effect: None,
-        })
     }
 }
 
@@ -208,8 +332,7 @@ mod tests {
         Run::new(RunId::new("run-1").unwrap(), steps, now).unwrap()
     }
 
-    #[test]
-    fn tool_step_returns_value_and_run_finishes() {
+    fn add_executor(args: Vec<i32>) -> SandboxStepExecutor {
         let sandbox = crate::ToolSandbox::new().unwrap();
         let add = sandbox.load_wat(ADD_WAT, SandboxLimits::default()).unwrap();
         let mut executor = SandboxStepExecutor::new();
@@ -219,11 +342,16 @@ mod tests {
             ToolStep {
                 tool: "add".to_string(),
                 export: "add".to_string(),
-                args: vec![2, 3],
+                args,
                 limits: None,
             },
         );
+        executor
+    }
 
+    #[test]
+    fn tool_step_returns_value_and_run_finishes() {
+        let mut executor = add_executor(vec![2, 3]);
         let mut store = MemoryStore::default();
         let run = test_run(&["plan", "tool_add"]);
         store.create_run(&run).unwrap();
@@ -280,5 +408,92 @@ mod tests {
         assert_eq!(failed.steps[0].status, StepStatus::Done);
         assert_eq!(failed.steps[1].status, StepStatus::Failed);
         assert_eq!(store.checkpoints(&run.id).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn policy_allow_runs_the_tool() {
+        let policy = Policy::parse("allow add\n").unwrap();
+        let mut executor = add_executor(vec![2, 3]).with_policy(policy);
+        let mut store = MemoryStore::default();
+        let run = test_run(&["plan", "tool_add"]);
+        store.create_run(&run).unwrap();
+
+        let finished = execute_run(&mut store, &run.id, &mut executor).unwrap();
+
+        assert_eq!(finished.status, RunStatus::Done);
+        assert_eq!(executor.tool_call_count(), 1);
+        let checkpoints = store.checkpoints(&run.id).unwrap();
+        assert!(checkpoints[1].state.contains("result=5"));
+    }
+
+    #[test]
+    fn policy_deny_stops_the_tool_and_never_calls_the_sandbox() {
+        let policy = Policy::parse("deny add\n").unwrap();
+        let mut executor = add_executor(vec![2, 3]).with_policy(policy);
+        let mut store = MemoryStore::default();
+        let run = test_run(&["plan", "tool_add"]);
+        store.create_run(&run).unwrap();
+
+        let err = execute_run(&mut store, &run.id, &mut executor).unwrap_err();
+
+        match err {
+            StoreError::Execution(message) => {
+                assert!(
+                    message.contains("denied by policy"),
+                    "unexpected message: {message}"
+                );
+            }
+            other => panic!("expected execution error, got {other:?}"),
+        }
+        assert_eq!(
+            executor.tool_call_count(),
+            0,
+            "the denied call must never reach the sandbox"
+        );
+        let failed = store.load_run(&run.id).unwrap().unwrap();
+        assert_eq!(failed.status, RunStatus::Failed);
+        assert_eq!(failed.steps[1].status, StepStatus::Failed);
+        assert_eq!(store.checkpoints(&run.id).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn policy_ask_does_not_run_the_tool() {
+        let policy = Policy::parse("ask add\n").unwrap();
+        let mut executor = add_executor(vec![2, 3]).with_policy(policy);
+        let mut store = MemoryStore::default();
+        let run = test_run(&["plan", "tool_add"]);
+        store.create_run(&run).unwrap();
+
+        let finished = execute_run(&mut store, &run.id, &mut executor).unwrap();
+
+        assert_eq!(finished.status, RunStatus::Done);
+        assert_eq!(
+            executor.tool_call_count(),
+            0,
+            "an ask verdict must not run the tool"
+        );
+        let checkpoints = store.checkpoints(&run.id).unwrap();
+        assert!(checkpoints[1].state.contains("needs operator approval"));
+        assert!(!checkpoints[1].state.contains("result=5"));
+    }
+
+    #[test]
+    fn policy_input_condition_denies_matching_argument() {
+        let policy = Policy::parse("allow add\ndeny add when input contains 13\n").unwrap();
+        let mut executor = add_executor(vec![13, 2]).with_policy(policy);
+        let mut store = MemoryStore::default();
+        let run = test_run(&["tool_add"]);
+        store.create_run(&run).unwrap();
+
+        let err = execute_run(&mut store, &run.id, &mut executor).unwrap_err();
+
+        match err {
+            StoreError::Execution(message) => {
+                assert!(message.contains("denied by policy"));
+                assert!(message.contains("input contains 13"));
+            }
+            other => panic!("expected execution error, got {other:?}"),
+        }
+        assert_eq!(executor.tool_call_count(), 0);
     }
 }

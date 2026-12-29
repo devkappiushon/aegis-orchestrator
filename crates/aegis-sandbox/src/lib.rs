@@ -177,6 +177,20 @@ impl WasmTool {
         args: &[i32],
         limits: SandboxLimits,
     ) -> Result<i32, SandboxError> {
+        self.call_i32_with_limits_report(export, args, limits).value
+    }
+
+    /// Call an exported function and report the result and the fuel used.
+    ///
+    /// Fuel used is the call limit minus the fuel that remains in the store.
+    /// On error the result holds the sandbox error and fuel used is still the
+    /// amount spent before the call stopped.
+    pub fn call_i32_with_limits_report(
+        &self,
+        export: &str,
+        args: &[i32],
+        limits: SandboxLimits,
+    ) -> CallReport {
         let mut store = Store::new(
             &self.engine,
             StoreState {
@@ -185,20 +199,35 @@ impl WasmTool {
             },
         );
         store.limiter(|state| state);
-        store
-            .set_fuel(limits.fuel)
-            .map_err(|err| SandboxError::Engine(err.to_string()))?;
+        if let Err(err) = store.set_fuel(limits.fuel) {
+            return CallReport {
+                value: Err(SandboxError::Engine(err.to_string())),
+                fuel_used: 0,
+            };
+        }
+        let value = self.invoke(&mut store, export, args, limits);
+        let remaining = store.get_fuel().unwrap_or(limits.fuel);
+        let fuel_used = limits.fuel.saturating_sub(remaining);
+        CallReport { value, fuel_used }
+    }
 
-        let instance = match Instance::new(&mut store, &self.module, &[]) {
+    fn invoke(
+        &self,
+        store: &mut Store<StoreState>,
+        export: &str,
+        args: &[i32],
+        limits: SandboxLimits,
+    ) -> Result<i32, SandboxError> {
+        let instance = match Instance::new(&mut *store, &self.module, &[]) {
             Ok(instance) => instance,
-            Err(err) => return Err(classify_error(&store, err, limits)),
+            Err(err) => return Err(classify_error(store, err, limits)),
         };
 
         let func = instance
-            .get_func(&mut store, export)
+            .get_func(&mut *store, export)
             .ok_or_else(|| SandboxError::UnknownExport(export.to_string()))?;
 
-        let ty = func.ty(&store);
+        let ty = func.ty(&*store);
         let params: Vec<ValType> = ty.params().collect();
         let results: Vec<ValType> = ty.results().collect();
         if params.len() != args.len()
@@ -214,8 +243,8 @@ impl WasmTool {
 
         let inputs: Vec<Val> = args.iter().map(|value| Val::I32(*value)).collect();
         let mut outputs = [Val::I32(0)];
-        if let Err(err) = func.call(&mut store, &inputs, &mut outputs) {
-            return Err(classify_error(&store, err, limits));
+        if let Err(err) = func.call(&mut *store, &inputs, &mut outputs) {
+            return Err(classify_error(store, err, limits));
         }
         if store.data().memory_denied {
             return Err(SandboxError::MemoryLimitExceeded {
@@ -227,6 +256,15 @@ impl WasmTool {
             _ => Err(SandboxError::Trap("unexpected result type".to_string())),
         }
     }
+}
+
+/// Result of one wasm tool call and the fuel it used.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallReport {
+    /// Value returned by the export, or the sandbox error.
+    pub value: Result<i32, SandboxError>,
+    /// Fuel units spent by this call.
+    pub fuel_used: u64,
 }
 
 struct StoreState {

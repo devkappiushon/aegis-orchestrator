@@ -31,10 +31,10 @@ Six milestones, M0 to M5. Each milestone is testable on its own. Numbers in the 
 
 ## M3: policy gate, guardrails and audit log
 
-- [ ] Policy gate before every tool call with a small config file
-- [ ] Tests that fail when the policy check is removed
-- [ ] Prompt injection pattern check on tool output and PII scrub on logged text
-- [ ] Append-only audit log for model calls, policy verdicts and tool calls
+- [x] Policy gate before every tool call with a small config file
+- [x] Tests that fail when the policy check is removed
+- [x] Prompt injection pattern check on tool output and PII scrub on logged text
+- [x] Append-only audit log for policy verdicts and tool calls
 
 ## M4: model backend and traces
 
