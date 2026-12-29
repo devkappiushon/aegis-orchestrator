@@ -2,7 +2,7 @@
 
 Aegis is the control plane for runs of an AI agent that calls tools. It records what the run did, why each tool call was allowed, and how to stop or undo it.
 
-v0.1 has these parts: a durable run state machine, Postgres checkpoints, a policy gate, a wasmtime tool sandbox, guardrails, an append-only audit log, a model backend and a console. This file describes the design. In code today: the `Decision` type, the M1 run state machine, the run executor and the Postgres store.
+v0.1 has these parts: a durable run state machine, Postgres checkpoints, a policy gate, a wasmtime tool sandbox, guardrails, an append-only audit log, a model backend and a console. This file describes the design. In code today: the `Decision` type, the M1 run state machine, the run executor, the Postgres store and the M2 wasmtime sandbox.
 
 ```
 console (Next.js)
@@ -89,6 +89,18 @@ The deny-list wins over the allow-list. A tool that is in neither list gets `Ask
 
 Each tool runs as a wasm module inside wasmtime, in its own store with a fuel limit and a memory cap per call. The module has no host file system, no environment variables and no sockets. A module that runs out of fuel or memory dies and returns a clear error to the step. The step records fuel used and duration.
 
+The code is in `crates/aegis-sandbox`. The crate depends on `wasmtime` and exposes these items:
+
+- `ToolSandbox`: owns a wasmtime `Engine` with fuel metering turned on. `load_wat` compiles WAT text and `load_wasm` compiles wasm bytes into a `WasmTool`. A bad module returns `SandboxError::BadModule`.
+- `WasmTool`: one compiled tool. `call_i32` calls an export that takes i32 parameters and returns one i32. Each call creates a fresh store and a fresh instance, so one call cannot change the state or the limits of the next call. `call_i32_with_limits` sets the limits for one call.
+- `SandboxLimits`: `fuel` and `memory_bytes`. The defaults are 1,000,000 fuel units and 16 MiB of linear memory. A call can override both.
+- `SandboxError`: `BadModule`, `InstantiationFailed`, `UnknownExport`, `InvalidSignature`, `FuelExhausted`, `MemoryLimitExceeded`, `Trap` and `Engine`. A call that burns its fuel returns `FuelExhausted`. A memory growth past the cap is refused by a wasmtime `ResourceLimiter` and the call returns `MemoryLimitExceeded`. Other traps return `Trap`.
+- `SandboxStepExecutor`: implements `aegis_core::StepExecutor`. A step name maps to a `ToolStep` with the tool name, export name, i32 arguments and optional limits. A successful call writes the result into the checkpoint state. A sandbox error fails the step and the run, and `execute_run` returns the sandbox error text. A step with no registered tool call finishes with a plain checkpoint.
+
+The sandbox has tests for a valid call, a fuel-limited loop, a memory-hungry tool, a bad module, an unknown export, a wrong signature, a trap, per-call limit override, a normal call after a failure, and the run executor on success and on failure. The WAT modules live in the test files.
+
+Measured on DEADSKY in WSL with a release build: sandbox start (engine plus compile of a small WAT module) is 0.69 ms, and a call that hits the default fuel limit takes 0.50 ms. Both are means of 20 runs.
+
 ## Guardrails
 
 Two checks guard the text:
@@ -111,7 +123,7 @@ The model backend is any OpenAI-compatible HTTP endpoint. The orchestrator sends
 Each metric in the README table maps to one place:
 
 - Policy check overhead: time around the policy gate call.
-- Sandbox start and fuel-limited call time: time around sandbox start and the tool call.
+- Sandbox start and fuel-limited call time: time around sandbox start and the tool call. Measured in M2: 0.69 ms to start (engine plus small WAT compile) and 0.50 ms for a call that hits the default fuel limit, release build in WSL on DEADSKY.
 - Crash resume: kill the process mid-run, resume, count repeated side effects. Measured in M1: 0 repeated side effects, 3 checkpoints for a 3-step run (1 per finished step).
 - Deterministic replay: run the same checkpoints twice, compare tool decisions.
 - Guardrail latency: time around each guardrail check.

@@ -1,0 +1,10 @@
+[package]
+name = "aegis-sandbox"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Wasmtime tool sandbox with fuel and memory limits for aegis-orchestrator."
+
+[dependencies]
+aegis-core = { path = "../aegis-core" }
+wasmtime = { version = "52.0.1", default-features = false, features = ["cranelift", "runtime", "std", "wat"] }

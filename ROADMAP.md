@@ -23,9 +23,11 @@ Six milestones, M0 to M5. Each milestone is testable on its own. Numbers in the 
 
 ## M2: tool sandbox
 
-- [ ] wasmtime sandbox for tool calls
-- [ ] Fuel limit and memory cap per call
-- [ ] Tests for a tool that loops and a tool that allocates too much
+- [x] wasmtime sandbox for tool calls
+- [x] Fuel limit and memory cap per call
+- [x] Tests for a tool that loops and a tool that allocates too much
+- [x] Tests for a valid call, a bad module, an unknown export and a fresh store after a failure
+- [x] Run step executor maps a failed tool call to a failed step and a failed run
 
 ## M3: policy gate, guardrails and audit log
 
